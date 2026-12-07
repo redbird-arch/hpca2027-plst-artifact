@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!assets/
+assets/*
+!assets/docker-tool-requirements.txt
+!assets/plot_image/
+assets/plot_image/*
+!assets/plot_image/plot-requirements.txt
+!assets/install-image.sh

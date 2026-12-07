@@ -1,0 +1,2051 @@
+////////////////////////////////////////////////////////////////////////////
+// MESI-cache actions definitions
+////////////////////////////////////////////////////////////////////////////
+// ACTIONS
+
+action(a_issueFetchToMemory, "a", desc="fetch data from memory") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        enqueue(DirRequestL2Network_out, RequestMsg, l2_request_latency) {
+            DPRINTF(RubySlicc, "a_issueFetchToMemory::addr=%x, Requestor=%d\n"
+                             , address, machineID);
+            out_msg.addr := address;
+            out_msg.Type := CoherenceRequestType:GETS;
+            out_msg.Requestor := machineID;
+            out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+            out_msg.MessageSize := MessageSizeType:Control;
+            out_msg.AccessMode := in_msg.AccessMode;
+            out_msg.Prefetch := in_msg.Prefetch;
+        }
+    }
+}
+
+action(a_issueFetchToMemoryForL1fwdfail, "aff", desc="fetch data from memory") {
+    enqueue(DirRequestL2Network_out, RequestMsg, l2_request_latency) {
+        DPRINTF(RubySlicc, "a_issueFetchToMemoryForL1fwdfail::addr=%x, Requestor=%d\n"
+                            , address, machineID);
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:GETS;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+        out_msg.MessageSize := MessageSizeType:Control;
+        assert(is_valid(tbe));
+        tbe.sendDataToRequestors := true;
+    }
+}
+
+action(b_forwardRequestToExclusive, "b", desc="Forward request to the exclusive L1") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        DirEntry dir_entry := getDirEntry(address);
+        assert(is_valid(dir_entry));
+        bool isContextSwitch := L2cache.isContextSwitch();
+        DPRINTF(RubySlicc, "b_forwardRequestToExclusive::addr=%x, requestor=%d, cache valid=%d, dir sharers=%s, real sharers=%s, isContextSwitch=%d\n"
+                         , address, in_msg.Requestor, is_valid(cache_entry), dir_entry.Sharers, dir_entry.RealSharers, isContextSwitch);
+
+        assert(dir_entry.Sharers.count() % cluster_size == 0);
+        assert(dir_entry.Sharers.count() / cluster_size == 1);
+        if ((dir_entry.Sharers.isElement(in_msg.Requestor) && dir_entry.Sharers.count() == 1) || 
+            (dir_entry.RealSharers.count() == 1 && ((PST_en && !isContextSwitch) || is_WC_dir) && dir_entry.RealSharers.isElement(in_msg.Requestor))) {
+            // logic only for full-bit
+            if(is_valid(cache_entry)) {
+                // this is the situation that cache is avail
+                // but directory is invalid
+                enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
+                    out_msg.addr := address;
+                    if (in_msg.Type == CoherenceRequestType:GETS ||
+                        in_msg.Type == CoherenceRequestType:GET_INSTR) {
+                        out_msg.Type := CoherenceResponseType:DATA_EXCLUSIVE;
+                    } else {
+                        assert(in_msg.Type == CoherenceRequestType:GETX);
+                        out_msg.Type := CoherenceResponseType:DATA;
+                    }
+                    out_msg.Sender := machineID;
+                    out_msg.Destination.add(in_msg.Requestor);
+                    out_msg.DataBlk := cache_entry.DataBlk;
+                    out_msg.Dirty := cache_entry.Dirty;
+                    out_msg.MessageSize := MessageSizeType:Response_Data;
+                    // out_msg.AckCount := 0 - dir_entry.Sharers.count();
+                    // out_msg.AckCount := out_msg.AckCount + 1;
+                }
+            } else {
+                // otherwise need to fetch memory
+                enqueue(DirRequestL2Network_out, RequestMsg, l2_request_latency) {
+                    out_msg.addr := address;
+                    out_msg.Type := CoherenceRequestType:GETS;
+                    out_msg.Requestor := machineID;
+                    out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+                    out_msg.MessageSize := MessageSizeType:Control;
+                    out_msg.AccessMode := in_msg.AccessMode;
+                    out_msg.Prefetch := in_msg.Prefetch;
+                    assert(is_valid(tbe));
+                    tbe.L1_GetS_IDs.add(in_msg.Requestor);
+                    if (in_msg.Type != CoherenceRequestType:GETX) {
+                        // except GETX, because GETX need DATA instead DATA_exclusive
+                        tbe.L1_GetX_ID := in_msg.Requestor;
+                    }
+                }
+            }
+        } else {
+            enqueue(L1RequestL2Network_out, RequestMsg, to_l1_latency) {
+                // formal
+                out_msg.addr := address;
+                out_msg.Type := in_msg.Type;
+                out_msg.Requestor := in_msg.Requestor;
+                if ((PST_en && !isContextSwitch) || (is_WC_dir && dir_entry.RealSharers.count() == 1)) {
+                    assert(cluster_size > 1);
+                    // Use IPSD to remove false CGV sharers when the pointer is valid.
+                    NetDest afterFilter := getIPSDFilteredSharers(dir_entry);
+                    out_msg.Destination := afterFilter;
+                } else {
+                    out_msg.Destination := dir_entry.Sharers;
+                }
+
+                // TSF selects exact LP endpoints through four sharers, then CGV.
+                if (TSF_en) {
+                    out_msg.Destination := getTSFSharers(dir_entry);
+                }
+                out_msg.Destination.remove(in_msg.Requestor);
+                out_msg.MessageSize := MessageSizeType:Request_Control;
+                out_msg.AccessMode := in_msg.AccessMode;
+                out_msg.Prefetch := in_msg.Prefetch;
+                assert(is_valid(tbe));
+                tbe.pendingAcks := out_msg.Destination.count();
+                //}
+                if (in_msg.Type != CoherenceRequestType:GETX &&
+                    in_msg.Type != CoherenceRequestType:UPGRADE) {
+                    // except GETX, because GETX need DATA instead DATA_exclusive
+                    tbe.L1_GetX_ID := in_msg.Requestor;
+                    // counter
+                    if (out_msg.Destination.count() > 0) {
+                        SF.profileEvictionsType(3);
+                        SF.profileSharersNum(out_msg.Destination.count());
+                        SF.profileSnoopNum(out_msg.Destination.count());
+                    }
+                } else {
+                    // counter
+                    if (out_msg.Destination.count() > 0) {
+                        SF.profileEvictionsType(1);
+                        SF.profileSharersNum(out_msg.Destination.count());
+                        SF.profileSnoopNum(out_msg.Destination.count());
+                    }
+                }
+            }
+        }
+    }
+}
+
+action(c_memoryReplacement, "cm", desc="Send data to memory because of mem_inv") {
+    //assert();
+    DirEntry dir_entry := getDirEntry(address);
+    assert(is_invalid(dir_entry));
+    DPRINTF(RubySlicc, "c_memoryReplacement::addr=%x, isMemInv=%d, cache valid=%d\n"
+                     , address, isMemInv(tbe), is_valid(cache_entry));
+    enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:MEMORY_DATA;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+        if (is_valid(cache_entry)) {
+            out_msg.DataBlk := cache_entry.DataBlk;
+            out_msg.Dirty := cache_entry.Dirty;
+        } else {
+            assert(isMemInv(tbe));
+            out_msg.DataBlk := tbe.DataBlk;
+            out_msg.Dirty := tbe.Dirty;
+        }
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+    }
+}
+
+action(c_exclusiveReplacement, "c", desc="Send data to memory") {
+    assert(is_valid(cache_entry));
+    DirEntry dir_entry := getDirEntry(address);
+    bool isCacheEvict := false;
+    int CacheEvictType := 0;
+    if(triggerInPort.isReady(clockEdge())) {
+        peek(triggerInPort, RequestMsg) {
+            isCacheEvict := (in_msg.Type == CoherenceRequestType:EVC);
+            CacheEvictType := in_msg.Len;
+        }
+    }
+    //counter
+    if (isCacheEvict) {
+        L2cache.profileEvictions();
+        L2cache.profileEvictionsType(CacheEvictType);
+    }
+    DPRINTF(RubySlicc, "c_exclusiveReplacement::addr=%x, dir valid=%d, dirty=%d, isCacheEvict=%d, data=%s\n"
+                     , address, is_valid(dir_entry), cache_entry.Dirty, isCacheEvict, cache_entry.DataBlk);
+    assert(isCacheEvict); // currently only support cache eviction
+    enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
+        if (is_invalid(dir_entry)) {
+            // the upstream does not have the block, so the 
+            // eviction should write back to mem
+            if (!isDirty(cache_entry) && isCacheEvict) {
+                out_msg.addr := address;
+                out_msg.Type := CoherenceResponseType:ACK;
+                out_msg.Sender := machineID;
+                out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+                out_msg.MessageSize := MessageSizeType:Response_Control;
+            } else {
+                out_msg.addr := address;
+                out_msg.Type := CoherenceResponseType:MEMORY_DATA;
+                out_msg.Sender := machineID;
+                out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+                out_msg.DataBlk := cache_entry.DataBlk;
+                out_msg.Dirty := cache_entry.Dirty;
+                out_msg.MessageSize := MessageSizeType:Response_Data;
+            }
+        } else {
+            out_msg.addr := address;
+            out_msg.Type := CoherenceResponseType:ACK_No_to_Mem;
+            out_msg.Sender := machineID;
+            out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+            // because silent evict, the upstream may not has data
+            // so that need to write data back to memory
+            out_msg.DataBlk := cache_entry.DataBlk;
+            out_msg.Dirty := cache_entry.Dirty;
+            out_msg.MessageSize := MessageSizeType:Response_Data;
+        }
+    }
+}
+
+action(d_sendDataToRequestor, "d", desc="Send data from cache to reqeustor") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        DPRINTF(RubySlicc, "d_sendDataToRequestor::addr=%x, Type=%d\n"
+                         , address, in_msg.Type);
+        if (is_valid(cache_entry)) {
+            bool isContextSwitch := L2cache.isContextSwitch();
+            State state := getState(tbe, cache_entry, address);
+            enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
+                out_msg.addr := address;
+                out_msg.Type := CoherenceResponseType:DATA;
+                out_msg.Sender := machineID;
+                out_msg.Destination.add(in_msg.Requestor);
+                out_msg.DataBlk := cache_entry.DataBlk;
+                out_msg.Dirty := cache_entry.Dirty;
+                out_msg.MessageSize := MessageSizeType:Response_Data;
+                if(is_invalid(getDirEntry(address))) {
+                    // allocate directory entry
+                    assert(!SF.isTagPresent(address));
+                    // SF must be available
+                    assert(SF.cacheAvail(address));
+                    assert(state == State:M);
+                    SF.allocate(address, new DirEntry);
+                    assignDirIPSDPointer(address, in_msg.Requestor,
+                    in_msg.AddressSpaceId, in_msg.AddressSpaceIdValid,
+                                         getDirEntry(address));
+                    //addSharer(address, in_msg.Requestor, getDirEntry(address));
+                }
+
+                DirEntry dir_entry := getDirEntry(address);
+                DPRINTF(RubySlicc, "d_sendDataToRequestor::addr=%x, Sharers=%s, dirty=%d, data=%s, isContextSwitch=%d\n"
+                                 , address, dir_entry.Sharers, out_msg.Dirty, out_msg.DataBlk, isContextSwitch);
+                if ((PST_en && !isContextSwitch) || (is_WC_dir && dir_entry.RealSharers.count() == 1)) {
+                    assert(cluster_size > 1);
+                    // Use the same IPSD-filtered sharers for AckCount.
+                    NetDest afterFilter := getIPSDFilteredSharers(dir_entry);
+                    out_msg.AckCount := 0 - afterFilter.count();
+                    if (afterFilter.isElement(in_msg.Requestor)) {
+                        out_msg.AckCount := out_msg.AckCount + 1;
+                    }
+                } else {
+                    out_msg.AckCount := 0 - dir_entry.Sharers.count();
+                    if (dir_entry.Sharers.isElement(in_msg.Requestor)) {
+                        out_msg.AckCount := out_msg.AckCount + 1;
+                    }
+                }
+
+                // Keep the data response consistent with TSF invalidation fanout.
+                if (TSF_en) {
+                    NetDest targets := getTSFSharers(dir_entry);
+                    targets.remove(in_msg.Requestor);
+                    out_msg.AckCount := 0 - targets.count();
+                }
+                
+                //counter
+                // if (out_msg.Destination.count() > 0) {
+                //     SF.profileEvictionsType(1);
+                //     SF.profileSharersNum(out_msg.Destination.count());
+                //     SF.profileSnoopNum(out_msg.Destination.count());
+                // }
+            }
+            if (state == State:SS) {
+                assert(in_msg.Type == CoherenceRequestType:GETX || 
+                       in_msg.Type == CoherenceRequestType:UPGRADE);
+                // invalid all the data sharers
+                enqueue(L1RequestL2Network_out, RequestMsg, to_l1_latency) {
+                    DirEntry dir_entry := getDirEntry(address);
+                    //assert(is_valid(cache_entry));
+                    assert(is_valid(dir_entry));
+                    out_msg.addr := address;
+                    out_msg.Type := CoherenceRequestType:INV;
+                    out_msg.Requestor := in_msg.Requestor;
+                    if ((PST_en && !isContextSwitch) || (is_WC_dir && dir_entry.RealSharers.count() == 1)) {
+                        assert(cluster_size > 1);
+                        // Use IPSD to remove false CGV sharers before invalidation.
+                        NetDest afterFilter := getIPSDFilteredSharers(dir_entry);
+                        out_msg.Destination := afterFilter;
+                    } else {
+                        out_msg.Destination := dir_entry.Sharers;
+                    }
+
+                    // TSF selects exact LP endpoints through four sharers, then CGV.
+                    if (TSF_en) {
+                        out_msg.Destination := getTSFSharers(dir_entry);
+                    }
+                    out_msg.Destination.remove(in_msg.Requestor);
+                    out_msg.MessageSize := MessageSizeType:Request_Control;
+                    DPRINTF(RubySlicc, "fwm_sendFwdInvToSharersMinusRequestor::addr=%x, sharers=%d, isContextSwitch=%d\n"
+                                    , address, out_msg.Destination, isContextSwitch);
+                    //counter
+                    if (out_msg.Destination.count() > 0) {
+                        SF.profileEvictionsType(1);
+                        SF.profileSharersNum(out_msg.Destination.count());
+                        SF.profileSnoopNum(out_msg.Destination.count());
+                    }
+                }
+            }
+            // if (is_valid(tbe)) {
+            //     // SS will allocate tbe first
+            //     assert(getState(tbe, cache_entry, address) == State:SS);
+            //     DPRINTF(RubySlicc, "d_sendDataToRequestor::has cache line, so deallocate tbe\n");
+            //     TBEs.deallocate(address);
+            //     unset_tbe();
+            // }
+        } else {
+            assert(getState(tbe, cache_entry, address) == State:SS);
+            assert(is_valid((getDirEntry(address))));
+            assert(is_valid(tbe));
+            assert(in_msg.Type == CoherenceRequestType:GETX || 
+                   in_msg.Type == CoherenceRequestType:UPGRADE);
+            DirEntry dir_entry := getDirEntry(address);
+            enqueue(L1RequestL2Network_out, RequestMsg, to_l1_latency) {
+                // if cache is invalid, so that we need to send
+                // request to upsteam
+                bool isContextSwitch := L2cache.isContextSwitch();
+                DPRINTF(RubySlicc, "d_sendDataToRequestor::send GETX requestors::addr=%x, requestor=%d, dir_sharers=%d, isContextSwitch=%d\n"
+                                    , address, in_msg.Requestor, dir_entry.Sharers, isContextSwitch);
+                out_msg.addr := address;
+                out_msg.Type := CoherenceRequestType:GETX_toL2;
+                out_msg.Requestor := in_msg.Requestor;
+                if ((PST_en && !isContextSwitch) || (is_WC_dir && dir_entry.RealSharers.count() == 1)) {
+                    assert(cluster_size > 1);
+                    // Forward only to IPSD-confirmed sharers when possible.
+                    NetDest afterFilter := getIPSDFilteredSharers(dir_entry);
+                    out_msg.Destination := afterFilter;
+                } else {
+                    out_msg.Destination := dir_entry.Sharers;
+                }
+
+                // TSF selects exact LP endpoints through four sharers, then CGV.
+                if (TSF_en) {
+                    out_msg.Destination := getTSFSharers(dir_entry);
+                }
+                out_msg.Destination.remove(in_msg.Requestor);
+                out_msg.MessageSize := MessageSizeType:Request_Control;
+                // update tbe ack
+                tbe.pendingAcks := out_msg.Destination.count();
+                // set ex requestor
+                tbe.L1_GetX_ID := in_msg.Requestor;
+                //counter
+                if (out_msg.Destination.count() > 0) {
+                    SF.profileEvictionsType(1);
+                    SF.profileSharersNum(out_msg.Destination.count());
+                    SF.profileSnoopNum(out_msg.Destination.count());
+                }
+            }
+        }
+    }
+}
+
+action(dd_sendExclusiveDataToRequestor, "dd", desc="Send data from cache to reqeustor") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
+            assert(is_valid(cache_entry));
+            DPRINTF(RubySlicc, "dd_sendExclusiveDataToRequestor::addr=%x, dirty=%d, data=%s\n"
+                             , address, cache_entry.Dirty, cache_entry.DataBlk);
+            out_msg.addr := address;
+            out_msg.Type := CoherenceResponseType:DATA_EXCLUSIVE;
+            out_msg.Sender := machineID;
+            out_msg.Destination.add(in_msg.Requestor);
+            out_msg.DataBlk := cache_entry.DataBlk;
+            out_msg.Dirty := cache_entry.Dirty;
+            out_msg.MessageSize := MessageSizeType:Response_Data;
+            if(is_invalid(getDirEntry(address))) {
+                // allocate directory entry
+                assert(!SF.isTagPresent(address));
+                SF.allocate(address, new DirEntry);
+                assignDirIPSDPointer(address, in_msg.Requestor,
+                    in_msg.AddressSpaceId, in_msg.AddressSpaceIdValid,
+                                     getDirEntry(address));
+                addSharer(address, in_msg.Requestor, getDirEntry(address));
+            } else {
+                assert(false);
+            }
+
+            // Maybe redundant logic
+            DirEntry dir_entry := getDirEntry(address);
+            out_msg.AckCount := 0 - dir_entry.Sharers.count();
+            if (dir_entry.Sharers.isElement(in_msg.Requestor)) {
+                out_msg.AckCount := out_msg.AckCount + 1;
+            }
+
+            // Sole-owner TSF allocation replies have no false CGV acknowledgements.
+            if (TSF_en) {
+                NetDest targets := getTSFSharers(dir_entry);
+                targets.remove(in_msg.Requestor);
+                out_msg.AckCount := 0 - targets.count();
+            }
+        }
+    }
+}
+
+action(ds_sendSharedDataToRequestor, "ds", desc="Send data from cache to reqeustor") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        DirEntry dir_entry := getDirEntry(address);
+        assert(is_valid(tbe));
+        DPRINTF(RubySlicc, "ds_sendSharedDataToRequestor::addr=%x, cache valid=%d, dir valid=%d, waitDataNum=%d\n"
+                         , address, is_valid(cache_entry), is_valid(dir_entry), tbe.waitDataNum);
+        if (is_valid(cache_entry)) {
+            enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
+                out_msg.addr := address;
+                out_msg.Type := CoherenceResponseType:DATA;
+                out_msg.Sender := machineID;
+                out_msg.Destination.add(in_msg.Requestor);
+                out_msg.DataBlk := cache_entry.DataBlk;
+                out_msg.Dirty := cache_entry.Dirty;
+                out_msg.MessageSize := MessageSizeType:Response_Data;
+                out_msg.AckCount := 0;
+            }
+            DPRINTF(RubySlicc, "ds_sendSharedDataToRequestor::has cache line, so deallocate tbe\n");
+            TBEs.deallocate(address);
+            unset_tbe();
+        } else {
+            //tbe.waitDataNum := tbe.waitDataNum + 1;
+            enqueue(L1RequestL2Network_out, RequestMsg, to_l1_latency) {
+                assert(is_valid(dir_entry));
+                out_msg.addr := address;
+                out_msg.Type := in_msg.Type;
+                out_msg.Requestor := in_msg.Requestor;
+                // since silent evict, the precise sharer is unknow
+                // so we forward requests to all the sharers
+                bool isContextSwitch := L2cache.isContextSwitch();
+                if ((PST_en && !isContextSwitch) || (is_WC_dir && dir_entry.RealSharers.count() == 1)) {
+                    assert(cluster_size > 1);
+                    // Use IPSD to avoid forwarding GETS to false sharers.
+                    NetDest afterFilter := getIPSDFilteredSharers(dir_entry);
+                    out_msg.Destination := afterFilter;
+                } else {
+                    out_msg.Destination := dir_entry.Sharers;
+                }
+
+                // TSF selects exact LP endpoints through four sharers, then CGV.
+                if (TSF_en) {
+                    out_msg.Destination := getTSFSharers(dir_entry);
+                }
+                out_msg.Destination.remove(in_msg.Requestor);
+                out_msg.MessageSize := MessageSizeType:Request_Control;
+                // reset pending acks
+                tbe.pendingAcks := out_msg.Destination.count();
+                // record the GETS requesters;
+                tbe.L1_GetS_IDs.add(in_msg.Requestor);
+                //counter
+                if (out_msg.Destination.count() > 0) {
+                    SF.profileEvictionsType(3);
+                    SF.profileSharersNum(out_msg.Destination.count());
+                    SF.profileSnoopNum(out_msg.Destination.count());
+                }
+            }
+        }
+    }
+}
+
+action(e_sendDataToGetSRequestors, "e", desc="Send data from cache to all GetS IDs") {
+    assert(is_valid(tbe));
+    assert(tbe.L1_GetS_IDs.count() > 0);
+    enqueue(responseL2Network_out, ResponseMsg, to_l1_latency) {
+        DirEntry dir_entry := getDirEntry(address);
+        assert(is_valid(dir_entry));
+        State state := getState(tbe, cache_entry, address);
+        assert(state == State:MT_IIB || state == State:MT_MB);
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:DATA;
+        out_msg.Sender := machineID;
+        out_msg.Destination := tbe.L1_GetS_IDs;  // internal nodes
+        out_msg.DataBlk := tbe.DataBlk;
+        out_msg.Dirty := (tbe.Dirty || isCacheDirty(cache_entry));
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+        out_msg.Needunblock := tbe.sendDataToRequestors;
+        // if (state == State:MT_MB) {
+        //     out_msg.AckCount := 1;
+        // }
+        DPRINTF(RubySlicc, "e_sendDataToGetSRequestors::addr=%x, Needunblock=%d, dirty=%d, Destination: %s, DataBlock: %s\n"
+                         , out_msg.addr, out_msg.Needunblock, out_msg.Dirty, out_msg.Destination, out_msg.DataBlk);
+    }
+}
+
+action(ex_sendExclusiveDataToGetSRequestors, "ex", desc="Send data from cache to all GetS IDs") {
+    assert(is_valid(tbe));
+    assert(tbe.L1_GetS_IDs.count() == 1);
+    enqueue(responseL2Network_out, ResponseMsg, to_l1_latency) {
+        DirEntry dir_entry := getDirEntry(address);
+        assert(is_valid(dir_entry));
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:DATA_EXCLUSIVE;
+        out_msg.Sender := machineID;
+        out_msg.Destination := tbe.L1_GetS_IDs;  // internal nodes
+        out_msg.DataBlk := tbe.DataBlk;
+        out_msg.Dirty := tbe.Dirty;
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+        DPRINTF(RubySlicc, "ex_sendExclusiveDataToGetSRequestors::addr=%x, Destination: %s, DataBlock: %s\n"
+                         , out_msg.addr, out_msg.Destination, out_msg.DataBlk);
+    }
+}
+
+action(ee_sendDataToGetXRequestor, "ee", desc="Send data from cache to GetX ID") {
+    enqueue(responseL2Network_out, ResponseMsg, to_l1_latency) {
+        assert(is_valid(tbe));
+        DirEntry dir_entry := getDirEntry(address);
+        assert(is_valid(dir_entry));
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:DATA;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(tbe.L1_GetX_ID);
+        if (getState(tbe, cache_entry, address) == State:SS_MB) {
+            // make sure that tbe datablk is valid
+            assert(tbe.sendDataToRequestors);
+        }
+        out_msg.DataBlk := tbe.DataBlk;
+        out_msg.Dirty := tbe.Dirty;
+        DPRINTF(RubySlicc, "ee_sendDataToGetXRequestor::addr=%x, Destination: %s, Dirty: %d, DataBlock: %s\n"
+                         , out_msg.addr, out_msg.Destination, out_msg.Dirty, out_msg.DataBlk);
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+    }
+}
+
+action(ed_sendDataToDirElement, "ed", desc="Send data from memory to directory element") {
+    peek(responseL2Network_in, ResponseMsg) {
+        enqueue(responseL2Network_out, ResponseMsg, to_l1_latency) {
+            DirEntry dir_entry := getDirEntry(address);
+            assert(is_valid(dir_entry));
+            assert(dir_entry.Sharers.count() % cluster_size == 0);
+            assert(is_valid(tbe));
+            assert(is_invalid(cache_entry));
+            out_msg.addr := address;
+            if (tbe.L1_GetS_IDs.count() <= cluster_size ) { // revise for IPST in cluster mode
+                if (tbe.L1_GetS_IDs.smallestElement() == tbe.L1_GetX_ID &&
+                    getState(tbe, cache_entry, address) != State:SS_MB) {
+                    // TODO: revise logic to adapt in cluster mode
+                    out_msg.Type := CoherenceResponseType:DATA_EXCLUSIVE;
+                } else {
+                    out_msg.Type := CoherenceResponseType:DATA;
+                }
+            } else {
+                out_msg.Type := CoherenceResponseType:DATA;
+            }
+            out_msg.Sender := machineID;
+            out_msg.Destination := tbe.L1_GetS_IDs;
+            assert(in_msg.Type == CoherenceResponseType:MEMORY_DATA);
+            out_msg.DataBlk := in_msg.DataBlk;
+            out_msg.Dirty   := in_msg.Dirty;
+            DPRINTF(RubySlicc, "ed_sendDataToDirElement::addr=%x, Destination: %s, DataBlock: %s\n"
+                             , out_msg.addr, out_msg.Destination, out_msg.DataBlk);
+            out_msg.MessageSize := MessageSizeType:Response_Data;
+        }
+    }
+}
+
+action(dsc_sendDataToGetSRequestorsFromCache, "dsc", desc="Send data from cache to all GetS IDs from cache") {
+    assert(is_valid(tbe));
+    assert(tbe.L1_GetS_IDs.count() == 1);
+    assert(is_valid(cache_entry));
+    //assert(is_valid(cache_entry));
+    peek(responseL2Network_in, ResponseMsg) {
+        enqueue(responseL2Network_out, ResponseMsg, to_l1_latency) {
+            out_msg.addr := address;
+            out_msg.Type := CoherenceResponseType:DATA;
+            out_msg.Sender := machineID;
+            out_msg.Destination := tbe.L1_GetS_IDs;  // internal nodes
+            if (in_msg.Type == CoherenceResponseType:DATA) {
+                out_msg.DataBlk := in_msg.DataBlk;
+                out_msg.Dirty := in_msg.Dirty;
+            } else if (isTBEsendDataToRequestors(tbe)) {
+                out_msg.DataBlk := tbe.DataBlk;
+                out_msg.Dirty := tbe.Dirty;
+            } else {
+                assert(is_valid(cache_entry));
+                //assert(isTBEsendDataToRequestors(tbe));
+                out_msg.DataBlk := cache_entry.DataBlk;
+                out_msg.Dirty := cache_entry.Dirty;
+            }
+            out_msg.Needunblock := true;
+            out_msg.MessageSize := MessageSizeType:Response_Data;
+            DPRINTF(RubySlicc, "dsc_sendDataToGetSRequestorsFromCache::addr=%x, Destination: %s, dirty=%d, DataBlock: %s\n"
+                             , out_msg.addr, out_msg.Destination, out_msg.Dirty, out_msg.DataBlk);
+        }
+        if (is_valid(cache_entry)) {
+            // update cache
+            cache_entry.Dirty := (in_msg.Dirty || cache_entry.Dirty || tbe.Dirty);
+            if (in_msg.Type == CoherenceResponseType:DATA) {
+                cache_entry.DataBlk := in_msg.DataBlk;
+            } else if (isTBEsendDataToRequestors(tbe)) {
+                cache_entry.DataBlk := tbe.DataBlk;
+            }
+        }
+    }
+}
+
+action(f_sendInvToSharers, "f", desc="invalidate sharers for L2 replacement") {
+    enqueue(L1RequestL2Network_out, RequestMsg, to_l1_latency) {
+        DirEntry dir_entry := getDirEntry(address);
+        assert(is_valid(dir_entry));
+        assert(is_valid(tbe));
+        bool isContextSwitch := L2cache.isContextSwitch();
+        bool is_mem_inv := isMemInv(tbe);
+        DPRINTF(RubySlicc, "f_sendInvToSharers::addr=%x, isContextSwitch=%d, isMemInv=%d, dest=%s\n"
+                         , address, isContextSwitch, is_mem_inv, dir_entry.Sharers);
+        if (is_mem_inv) {
+            out_msg.isMemInv := is_mem_inv;
+        } else {
+            tbe.dirToEvict  := true;
+        }
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:INV_EVC;
+        out_msg.Requestor := machineID;
+        if ((PST_en && !isContextSwitch) || (is_WC_dir && dir_entry.RealSharers.count() == 1)) {
+            assert(cluster_size > 1);
+            // Directory eviction invalidates only IPSD-confirmed sharers.
+            NetDest afterFilter := getIPSDFilteredSharers(dir_entry);
+            out_msg.Destination := afterFilter;
+        } else {
+            out_msg.Destination := dir_entry.Sharers;
+        }
+
+        // Full TO/CV replacement uses precisely the same targets as its acks.
+        if (TSF_en) {
+            out_msg.Destination := getTSFSharers(dir_entry);
+            if (!is_mem_inv) {
+                SF.profileTSFFullReplacement(dir_entry.RealSharers.count() > 4);
+            }
+        }
+        out_msg.MessageSize := MessageSizeType:Request_Control;
+        // revise tbe ackacount
+        tbe.pendingAcks := out_msg.Destination.count();
+        // counter
+        if (out_msg.Destination.count() > 0) {
+            SF.profileEvictionsType(2);
+            SF.profileSharersNum(out_msg.Destination.count());
+            SF.profileSnoopNum(out_msg.Destination.count());
+        }
+    }
+}
+
+action(fwm_sendFwdInvToSharersMinusRequestor, "fwm", desc="invalidate sharers for request, requestor is sharer") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        State state := getState(tbe, cache_entry, address);
+        if ((in_msg.Type == CoherenceRequestType:GETX ||
+             in_msg.Type == CoherenceRequestType:UPGRADE) && 
+            is_invalid(cache_entry) && state == State:SS) {
+            DPRINTF(RubySlicc, "fwm_sendFwdInvToSharersMinusRequestor::has send GETX/UPGRADE to sharers::addr=%x\n"
+                             , address);
+        } else {
+            // potentially segment, because IPST may let Dest become 0
+            enqueue(L1RequestL2Network_out, RequestMsg, to_l1_latency) {
+                DirEntry dir_entry := getDirEntry(address);
+                //assert(is_valid(cache_entry));
+                assert(is_valid(dir_entry));
+                out_msg.addr := address;
+                out_msg.Type := CoherenceRequestType:INV;
+                out_msg.Requestor := in_msg.Requestor;
+                bool isContextSwitch := L2cache.isContextSwitch();
+                if ((PST_en && !isContextSwitch) || (is_WC_dir && dir_entry.RealSharers.count() == 1)) {
+                    assert(cluster_size > 1);
+                    // Request invalidation follows the same IPSD filter.
+                    NetDest afterFilter := getIPSDFilteredSharers(dir_entry);
+                    out_msg.Destination := afterFilter;
+                } else {
+                    out_msg.Destination := dir_entry.Sharers;
+                }
+
+                // TSF selects exact LP endpoints through four sharers, then CGV.
+                if (TSF_en) {
+                    out_msg.Destination := getTSFSharers(dir_entry);
+                }
+                out_msg.Destination.remove(in_msg.Requestor);
+                out_msg.MessageSize := MessageSizeType:Request_Control;
+                DPRINTF(RubySlicc, "fwm_sendFwdInvToSharersMinusRequestor::addr=%x, sharers=%d, isContextSwitch=%d\n"
+                                , address, out_msg.Destination, isContextSwitch);
+                //counter
+                if (out_msg.Destination.count() > 0) {
+                    SF.profileEvictionsType(1);
+                    SF.profileSharersNum(out_msg.Destination.count());
+                    SF.profileSnoopNum(out_msg.Destination.count());
+                }
+            }
+        }
+    }
+}
+
+// OTHER ACTIONS
+action(i_allocateTBE, "i", desc="Allocate TBE for request") {
+    if (is_invalid(tbe)) {
+        check_allocate(TBEs);
+        DirEntry dir_entry := getDirEntry(address);
+        State state := getState(tbe, cache_entry, address);
+        //assert(is_valid(dir_entry));
+        DPRINTF(RubySlicc, "i_allocateTBE::addr=%x, state=%d\n"
+                        , address, state);
+
+        TBEs.allocate(address);
+        set_tbe(TBEs[address]);
+        tbe.L1_GetS_IDs.clear();
+        // must set state in advance
+        tbe.TBEState := state;
+        if (is_valid(cache_entry)) {
+            tbe.DataBlk := cache_entry.DataBlk;
+            tbe.Dirty := cache_entry.Dirty;
+        }
+        if (is_valid(dir_entry)) {
+            tbe.pendingAcks := dir_entry.Sharers.count();
+        }
+    } else {
+        DPRINTF(RubySlicc, "i_allocateTBE::has existed::addr=%x, state=%d\n"
+                         , address, getState(tbe, cache_entry, address));
+    }
+}
+
+action(sf_setMemoryInv, "sf", desc="set memory_inv flag in tbe") {
+    DPRINTF(RubySlicc, "sf_setMemoryInv::addr=%x\n", address);
+    assert(is_valid(tbe));
+    tbe.isMemInv := true;
+}
+
+action(s_deallocateTBE, "s", desc="Deallocate external TBE") {
+    if (is_valid(tbe)) {
+        DPRINTF(RubySlicc, "s_deallocateTBE::ADDR=%x\n", address);
+        TBEs.deallocate(address);
+        unset_tbe();
+    }
+}
+
+action(rs_recordpreState, "rps", desc="record previous state for cache evict") {
+    assert(is_valid(tbe));
+    tbe.PreState := getState(tbe, cache_entry, address);
+}
+
+action(jj_popL1RequestQueue, "\j", desc="Pop incoming L1 request queue") {
+    Tick delay := L1RequestL2Network_in.dequeue(clockEdge());
+    profileMsgDelay(0, ticksToCycles(delay));
+}
+
+action(jjt_popTriggerPort, "\jjt", desc="Pop trigger queue") {
+    Tick delay := triggerInPort.dequeue(clockEdge());
+    profileMsgDelay(0, ticksToCycles(delay));
+}
+
+action(k_popUnblockQueue, "k", desc="Pop incoming unblock queue") {
+    Tick delay := L1unblockNetwork_in.dequeue(clockEdge());
+    profileMsgDelay(0, ticksToCycles(delay));
+}
+
+action(o_popIncomingResponseQueue, "o", desc="Pop Incoming Response queue") {
+    Tick delay := responseL2Network_in.dequeue(clockEdge());
+    profileMsgDelay(1, ticksToCycles(delay));
+}
+
+action(m_allocDataFromMem, "ad", desc="Allocate data from mem to tbe") {
+    peek(responseL2Network_in, ResponseMsg) {
+        DPRINTF(RubySlicc, "m_allocDataFromMem::addr=%x, datablk=%s\n"
+                         , address, in_msg.DataBlk);
+        assert(is_valid(tbe));
+        assert(in_msg.Type == CoherenceResponseType:MEMORY_DATA);
+        tbe.DataBlk := in_msg.DataBlk;
+        tbe.Dirty := in_msg.Dirty;
+    }
+}
+
+action(mr_writeDataToCacheFromPUTX, "mr", desc="Write data from request queue to cache") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        // PUTX to write data back
+        DPRINTF(RubySlicc, "mr_writeDataToCacheFromPUTX::addr=%x, dirty=%d\n"
+                         , in_msg.addr, in_msg.Dirty);
+        assert(in_msg.Dirty);
+        // need to allocate cache
+        if (is_invalid(cache_entry)) {
+            if (L2cache.cacheAvail(address)) {
+                set_cache_entry(L2cache.allocate(address, new CacheEntry));
+                cache_entry.DataBlk := in_msg.DataBlk;
+                cache_entry.Dirty := in_msg.Dirty;
+                L2cache.removePendingAddr(in_msg.addr);
+            } else {
+                State orgState := getState(tbe, cache_entry, in_msg.addr);
+                // need replacement
+                Addr victim := L2cache.cacheProbe(in_msg.addr);
+                CacheEntry L2cache_entry := getCacheEntry(victim);
+                TBE tbe_victim := TBEs[victim];
+                DPRINTF(RubySlicc, "mr_writeDataToCacheFromPUTX::Cache victim::addr=%x, state=%d, victim=%x, state=%d, victim line is valid=%d\n"
+                                 , in_msg.addr, orgState, victim, getState(tbe_victim, L2cache_entry, victim), is_valid(L2cache_entry));
+                // set dir_entry flag, to block other request
+                if (orgState == State:MT) {
+                    DirEntry dir_entry := getDirEntry(address);
+                    assert(is_valid(dir_entry));
+                    dir_entry.waitEvict := true;
+                }
+                stall_and_wait(L1RequestL2Network_in, victim);
+                if (is_valid(L2cache_entry)) {
+                    // trigger cache replacement by trigger port
+                    enqueue(triggerOutPort, RequestMsg, 0) {
+                        out_msg.addr := victim;
+                        out_msg.Type := CoherenceRequestType:EVC;
+                        out_msg.AccessMode := in_msg.AccessMode;
+                        out_msg.MessageSize := in_msg.MessageSize;
+                        out_msg.DataBlk := L2cache_entry.DataBlk;
+                        out_msg.Dirty := L2cache_entry.Dirty;
+                        out_msg.Len := 1;
+                    }
+                }
+            }
+        } else {
+            // data checker
+            // if (cache_entry.Dirty) {
+            //     assert(cache_entry.DataBlk == in_msg.DataBlk);
+            // }
+            cache_entry.DataBlk := in_msg.DataBlk;
+            cache_entry.Dirty := in_msg.Dirty;
+            L2cache.removePendingAddr(in_msg.addr);
+        }
+        if (is_valid(cache_entry)) {
+            // trigger PUTX-end
+            DPRINTF(RubySlicc, "mr_writeDataToCacheFromRequest::PUTX end::addr=%x\n"
+                             , in_msg.addr);
+            enqueue(triggerOutPort, RequestMsg, 0) {
+                out_msg.addr := in_msg.addr;
+                out_msg.Type := in_msg.Type;
+                out_msg.AccessMode := in_msg.AccessMode;
+                out_msg.Requestor := in_msg.Requestor;
+                out_msg.Destination := in_msg.Destination;
+                out_msg.MessageSize := in_msg.MessageSize;
+                out_msg.DataBlk := in_msg.DataBlk;
+                out_msg.Len := in_msg.Len;
+                out_msg.Dirty := in_msg.Dirty;
+                out_msg.Prefetch := in_msg.Prefetch;
+            }
+        }
+    }
+}
+
+action(mr_writeDataToCacheFromRespond, "mrs", desc="Write data from response queue to cache") {
+    peek(responseL2Network_in, ResponseMsg) {
+        State state := getState(tbe, cache_entry, address);
+        DPRINTF(RubySlicc, "mr_writeDataToCacheFromRespond::addr=%x, dirty=%d, Type=%d state=%d\n"
+                         , in_msg.addr, in_msg.Dirty, in_msg.Type, state);
+        if (in_msg.Type == CoherenceResponseType:ACK && !isDirToEvict(tbe)) {
+            // data sharing with data back
+            assert(is_valid(tbe));
+            assert(isTBEsendDataToRequestors(tbe));
+            if (is_invalid(cache_entry)) {
+                if (L2cache.cacheAvail(address)) {
+                    set_cache_entry(L2cache.allocate(address, new CacheEntry));
+                    cache_entry.DataBlk := tbe.DataBlk;
+                    cache_entry.Dirty := tbe.Dirty;
+                }
+            } else {
+                cache_entry.DataBlk := tbe.DataBlk;
+                cache_entry.Dirty := tbe.Dirty;
+            }
+        } else {
+            assert(in_msg.Type == CoherenceResponseType:DATA ||
+                   in_msg.Type == CoherenceResponseType:MEMORY_DATA);
+            if (is_invalid(cache_entry)) {
+                if (L2cache.cacheAvail(address)) {
+                    set_cache_entry(L2cache.allocate(address, new CacheEntry));
+                    cache_entry.DataBlk := in_msg.DataBlk;
+                    cache_entry.Dirty := in_msg.Dirty;
+                } else {
+                    // it is possible the victim is still in the stall
+                    // when data back. Hence, if state is IS/MT_IIB and data 
+                    // may be clean, we do not allocate cache here, since
+                    // data will be kept in the upstream even if it is dirty
+                    assert(!in_msg.Dirty || (in_msg.Dirty && (state == State:MT_MB ||
+                                                              state == State:MT_IIB)));
+                    // TODO: MAY BE FAULT!!
+                }
+            } else {
+                assert(in_msg.Type != CoherenceResponseType:MEMORY_DATA);
+                cache_entry.DataBlk := in_msg.DataBlk;
+                cache_entry.Dirty := (in_msg.Dirty || cache_entry.Dirty);
+            }
+        }
+        if (is_valid(cache_entry)) {
+            DPRINTF(RubySlicc, "mr_writeDataToCacheFromRespond::data collect::addr=%x, dirty=%d, data=%s\n"
+                             , address, cache_entry.Dirty, cache_entry.DataBlk);
+            // data checker
+            if (in_msg.Type == CoherenceResponseType:DATA) {
+                assert(cache_entry.DataBlk == in_msg.DataBlk);
+            }
+            if (in_msg.Type == CoherenceResponseType:ACK && !isDirToEvict(tbe)) {
+                assert(cache_entry.DataBlk == tbe.DataBlk);
+            }
+        }
+    }
+}
+
+action(mr_writeDataToCacheFromBackInvalid, "mrsbk", desc="Write data from response queue to cache for back invalid") {
+    peek(responseL2Network_in, ResponseMsg) {
+        State state := getState(tbe, cache_entry, address);
+        DPRINTF(RubySlicc, "mr_writeDataToCacheFromBackInvalid::addr=%x, dirty=%d, Type=%d state=%d\n"
+                         , in_msg.addr, in_msg.Dirty, in_msg.Type, state);
+        assert(is_valid(tbe));
+        if (in_msg.Type == CoherenceResponseType:DATA && in_msg.Dirty) {
+            tbe.DataBlk := in_msg.DataBlk;
+            tbe.Dirty := in_msg.Dirty;
+            tbe.dataBackInvalid := true;
+        }
+
+        if (state == State:I_I) {
+            assert(tbe.dataBackInvalid);
+            assert(is_invalid(cache_entry));
+            assert(L2cache.cacheAvail(address));
+            set_cache_entry(L2cache.allocate(address, new CacheEntry));
+            cache_entry.DataBlk := tbe.DataBlk;
+            cache_entry.Dirty := tbe.Dirty;
+        } else {
+            assert(state == State:S_I);
+            assert(is_valid(cache_entry));
+            // data checker
+            if (isdataBackInvalid(tbe)) {
+                assert(tbe.Dirty);
+                cache_entry.DataBlk := tbe.DataBlk;
+            }
+            if (in_msg.Type == CoherenceResponseType:DATA) {
+                assert(in_msg.Dirty);
+                cache_entry.DataBlk := in_msg.DataBlk;
+            }
+            cache_entry.Dirty := true;
+        }
+    }
+}
+
+action(mr_writeDataToTBEFromRespond, "mrts", desc="Write data from response queue to TBE") {
+    peek(responseL2Network_in, ResponseMsg) {
+        State state := getState(tbe, cache_entry, address);
+        DPRINTF(RubySlicc, "mr_writeDataToTBEFromRespond::addr=%x, dirty=%d, type=%d, state=%d, data=%s\n"
+                         , in_msg.addr, in_msg.Dirty, in_msg.Type, state, in_msg.DataBlk);
+        // need to allocate cache
+        assert(is_valid(tbe));
+        if (in_msg.Type == CoherenceResponseType:DATA) {
+            tbe.sendDataToRequestors := true;
+            if (!tbe.Dirty) {
+                tbe.Dirty := in_msg.Dirty;
+            }
+            tbe.DataBlk := in_msg.DataBlk;
+        }
+    }
+}
+
+action(c_checkCache, "ccc", desc="Check cache can be allocate before back invalidation") {
+    //peek(L1RequestL2Network_in, RequestMsg) {
+    //assert(is_valid(tbe));
+    bool request_need_allocate_cache := needAllocateCache(getState(tbe, cache_entry, address), address, cache_entry);
+    bool evict_need_allocate_cache := isCacheToEvict(tbe) || isDirToEvict(tbe);
+    //assert(evict_need_allocate_cache || request_need_allocate_cache);
+    DPRINTF(RubySlicc, "c_checkCache::addr=%x, evict_need_ac=%d, request_need_ac=%d\n"
+                    , address, evict_need_allocate_cache, request_need_allocate_cache);
+
+    if (!L2cache.cacheAvail(address) && (evict_need_allocate_cache || request_need_allocate_cache)) {
+        Addr victim := L2cache.cacheProbe(address);
+        CacheEntry L2cache_entry := getCacheEntry(victim);
+        TBE tbe_victim := TBEs[victim];
+        DPRINTF(RubySlicc, "c_checkCache::Cache victim::addr=%x, victim=%x, victim state=%d\n"
+                        , address, victim, getState(tbe_victim, L2cache_entry, victim));
+
+        if(is_valid(L2cache_entry)) {
+            // has risk
+            enqueue(triggerOutPort, RequestMsg, 0) {
+                out_msg.addr := victim;
+                out_msg.Type := CoherenceRequestType:EVC;
+                out_msg.DataBlk := L2cache_entry.DataBlk;
+                out_msg.Dirty := L2cache_entry.Dirty;
+                if (evict_need_allocate_cache) {
+                    out_msg.Len := 2;
+                    if (is_valid(tbe)) {
+                        tbe.hasprofileBIDirty := true; // flag to count
+                    }
+                } else {
+                    out_msg.Len := 3;
+                }
+            }
+            // directly allocate cache here
+            // otherwise, the other request
+            // will opccupy the cache line
+            // save cache line for incoming request
+            L2cache_entry.aheadAllocate := true;
+            L2cache_entry.aheadAddr := address;
+            // set MRU to stop replacement twice
+            L2cache.setMRU(victim);
+        }
+
+    } else if (evict_need_allocate_cache || request_need_allocate_cache) {
+        // still need save pending address
+        L2cache.savePendingAddr(address, machineID);
+    }
+    //}
+}
+
+action(q_updateAck, "q", desc="update pending ack count") {
+    peek(responseL2Network_in, ResponseMsg) {
+        assert(is_valid(tbe));
+        assert(in_msg.AckCount < 2);
+        tbe.pendingAcks := tbe.pendingAcks - 1;
+        APPEND_TRANSITION_COMMENT(in_msg.AckCount);
+        APPEND_TRANSITION_COMMENT(" p: ");
+        APPEND_TRANSITION_COMMENT(tbe.pendingAcks);
+    }
+    DPRINTF(RubySlicc, "q_updateAck::addr=%x, pendingAcks=%d\n"
+                     , address, tbe.pendingAcks);
+}
+
+action(qq_writeDataToTBE, "\qq", desc="Write data from response queue to TBE") {
+    peek(responseL2Network_in, ResponseMsg) {
+        assert(is_valid(tbe));
+        DPRINTF(RubySlicc, "qq_writeDataToTBE::addr=%x, type=%d, dirty=%d\n"
+                         , address, in_msg.Type, in_msg.Dirty);
+        if (in_msg.Type == CoherenceResponseType:DATA && in_msg.Dirty) {
+            tbe.DataBlk := in_msg.DataBlk;
+            tbe.Dirty := in_msg.Dirty;
+            tbe.dataBackInvalid := true;
+        }
+    }
+}
+
+action(ss_recordGetSL1ID, "\s", desc="Record L1 GetS for load response") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        assert(is_valid(tbe));
+        DPRINTF(RubySlicc, "ss_recordGetSL1ID::addr=%x, requester=%d, L1_GetS_IDs=%s\n"
+                         , address, in_msg.Requestor, tbe.L1_GetS_IDs);
+        tbe.L1_GetS_IDs.add(in_msg.Requestor);
+    }
+}
+
+action(xx_recordGetXL1ID, "\x", desc="Record L1 GetX for store response") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        assert(is_valid(tbe));
+        tbe.L1_GetX_ID := in_msg.Requestor;
+        DPRINTF(RubySlicc, "xx_recordGetXL1ID::addr=%x, GetX_ID=%d\n"
+                         , address, in_msg.Requestor);
+    }
+}
+
+action(set_setMRU, "\set", desc="set the MRU entry") {
+    L2cache.setMRU(address);
+    SF.setMRU(address);
+}
+
+action(qq_allocateL2CacheBlock, "\q", desc="Set L2 cache tag equal to tag of block B.") {
+    DPRINTF(RubySlicc, "qq_allocateL2CacheBlock::addr=%x\n", address);
+    assert(L2cache.cacheAvail(address));
+    if (is_invalid(cache_entry)) {
+        set_cache_entry(L2cache.allocate(address, new CacheEntry));
+    }
+}
+
+action(qq_allocateDirBlock, "\qdir", desc="Set dir tag equal to tag of block B.") {
+    DPRINTF(RubySlicc, "qq_allocateDirBlock::addr=%x\n", address);
+    assert(SF.cacheAvail(address));
+    DirEntry dir_entry := getDirEntry(address);
+    if (is_invalid(dir_entry)) {
+        assert(!SF.isTagPresent(address));
+        SF.allocate(address, new DirEntry);
+        SF.removePendingAddr(address);
+    }
+    peek(L1RequestL2Network_in, RequestMsg) {
+        assignDirIPSDPointer(address, in_msg.Requestor,
+                    in_msg.AddressSpaceId, in_msg.AddressSpaceIdValid,
+                                getDirEntry(address));
+    }
+}
+
+action(qc_clearDirIPSDptr, "\qc", desc="update PLST pointer on read hits.") {
+    if (PST_group) {
+        peek(L1RequestL2Network_in, RequestMsg) {
+            DirEntry dir_entry := getDirEntry(address);
+            assert(is_valid(dir_entry));
+            int ipsd_index := getIPSDIndexFromRequestor(in_msg.Requestor, in_msg.AddressSpaceId, in_msg.AddressSpaceIdValid);
+            DPRINTF(RubySlicc, "qc_clearDirIPSDptr::addr=%x, ipsd_val=%d, cpsd_ptr=%d, pptr=%d, requestor=%d, ipsd_index=%d\n"
+                             , address, dir_entry.ipsd_val, dir_entry.cpsd_ptr
+                             , dir_entry.ipsd_pointer, in_msg.Requestor
+                             , ipsd_index);
+            updateDirPPtrOnRead(address, in_msg.Requestor,
+                    in_msg.AddressSpaceId, in_msg.AddressSpaceIdValid, dir_entry);
+        }
+    }
+}
+
+action(qr_resetDirPPtrOnWrite, "\qr", desc="reset PLST pointer on write hits.") {
+    if (PST_group) {
+        peek(L1RequestL2Network_in, RequestMsg) {
+            DirEntry dir_entry := getDirEntry(address);
+            if (is_valid(dir_entry)) {
+                assert(in_msg.Type == CoherenceRequestType:GETX ||
+                       in_msg.Type == CoherenceRequestType:UPGRADE);
+                DPRINTF(RubySlicc, "qr_resetDirPPtrOnWrite::addr=%x, old_val=%d, old_cpsd_ptr=%d, old_pptr=%d, requestor=%d\n"
+                                 , address, dir_entry.ipsd_val
+                                 , dir_entry.cpsd_ptr, dir_entry.ipsd_pointer
+                                 , in_msg.Requestor);
+                resetDirPPtrOnWrite(address, in_msg.Requestor,
+                    in_msg.AddressSpaceId, in_msg.AddressSpaceIdValid, dir_entry);
+            }
+        }
+    }
+}
+
+action(rr_deallocateL2CacheBlock, "\r", desc="Deallocate L2 cache block.  Sets the cache to not present, allowing a replacement in parallel with a fetch.") {
+    bool isCacheEvict := false;
+    if(triggerInPort.isReady(clockEdge())) {
+        peek(triggerInPort, RequestMsg) {
+            isCacheEvict := (in_msg.Type == CoherenceRequestType:EVC);
+        }
+    }
+    assert(is_valid(tbe));
+    if (is_valid(cache_entry)) {
+        // set tbe to be eivct
+        // but may encounter BUG
+        tbe.cacheToEvict := isCacheEvict;
+        bool ahead_allocate := cache_entry.aheadAllocate;
+        Addr ahead_addr := cache_entry.aheadAddr;
+        DPRINTF(RubySlicc, "rr_deallocateL2CacheBlock::addr=%x, isCacheEvict=%d, allocaahead=%d, aheadAddr=%x\n"
+                        , address, isCacheEvict, cache_entry.aheadAllocate, cache_entry.aheadAddr);
+        if (isMemInv(tbe)) {
+            tbe.Dirty := cache_entry.Dirty;
+            tbe.DataBlk := cache_entry.DataBlk;
+        }
+        L2cache.deallocate(address);
+        unset_cache_entry();
+        if (ahead_allocate) {
+            L2cache.savePendingAddr(ahead_addr, machineID);
+        }
+    } else {
+        assert(isMemInv(tbe));
+        // is memery invalidate
+    }
+}
+
+action(rr_deallocateDirBlock, "\rdir", desc="Deallocate dir.  Sets the dir to not present, allowing a replacement in parallel with a fetch.") {
+    DPRINTF(RubySlicc, "rr_deallocateDirBlock::addr=%x\n"
+                     , address);
+    assert(SF.isTagPresent(address));
+    SF.deallocate(address);
+}
+
+action(t_sendWBAck, "t", desc="Send writeback ACK") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        enqueue(responseL2Network_out, ResponseMsg, to_l1_latency) {
+            out_msg.addr := address;
+            out_msg.Type := CoherenceResponseType:WB_ACK;
+            out_msg.Sender := machineID;
+            out_msg.Destination.add(in_msg.Requestor);
+            out_msg.MessageSize := MessageSizeType:Response_Control;
+        }
+    }
+}
+
+action(tt_sendSilentToMem, "ttm", desc="Send ACK_Silent to mem") {
+    assert(is_valid(tbe));
+    DPRINTF(RubySlicc, "tt_sendSilentToMem::addr=%x, hasSendDataToMem=%d, dirEvictbutPUTX=%d\n"
+                     , address, tbe.hasSendDataToMem, tbe.dirEvictbutPUTX);
+    if(!tbe.hasSendDataToMem && !tbe.dirEvictbutPUTX) {
+        // if I_I encounters PUTX, the data will allocate in
+        // LLC, so that we do not need to send ACK_Silent
+        enqueue(responseL2Network_out, ResponseMsg, 1) {
+            out_msg.addr := address;
+            out_msg.Type := CoherenceResponseType:ACK_Silent;
+            // ACK_Silent is only used here
+            // to notice memory control that certain block is not maintained
+            // by the upstream 
+            out_msg.Sender := machineID;
+            out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+            out_msg.MessageSize := MessageSizeType:Response_Control;
+        }
+    }
+}
+
+action(t_sendDataToMem, "tm", desc="Send data to mem when cache is unavail") {
+    peek(responseL2Network_in, ResponseMsg) {
+        DPRINTF(RubySlicc, "t_sendDataToMem::addr=%x, hasSendDataToMem=%d, isDirty=%d\n"
+                         , address, tbe.hasSendDataToMem, in_msg.Dirty);
+        assert(is_valid(tbe));
+        assert(in_msg.Dirty || tbe.Dirty);
+        assert(is_invalid(cache_entry));
+        if(!tbe.hasSendDataToMem) {
+            tbe.hasSendDataToMem := true;
+            enqueue(responseL2Network_out, ResponseMsg, l2_request_latency) {
+                out_msg.addr := address;
+                out_msg.Type := CoherenceResponseType:MEMORY_DATA;
+                out_msg.Sender := machineID;
+                out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+                if (in_msg.Dirty) {
+                    assert(in_msg.Type == CoherenceResponseType:DATA);
+                    out_msg.DataBlk := in_msg.DataBlk;
+                    out_msg.Dirty := in_msg.Dirty;
+                } else {
+                    assert(tbe.Dirty);
+                    out_msg.DataBlk := tbe.DataBlk;
+                    out_msg.Dirty := tbe.Dirty;
+                }
+                out_msg.MessageSize := MessageSizeType:Response_Data;
+            }
+        }
+    }
+}
+
+action(ts_sendInvAckToUpgrader, "ts", desc="Send ACK to upgrader") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        enqueue(responseL2Network_out, ResponseMsg, to_l1_latency) {
+            DirEntry dir_entry := getDirEntry(address);
+            //assert(is_valid(cache_entry));
+            assert(is_valid(dir_entry));
+            DPRINTF(RubySlicc, "ts_sendInvAckToUpgrader::addr=%x, requestor=%d, dir_sharers=%d\n"
+                             , address, in_msg.Requestor, dir_entry.Sharers);
+            assert(dir_entry.Sharers.isElement(in_msg.Requestor));
+            out_msg.addr := address;
+            out_msg.Type := CoherenceResponseType:ACK;
+            out_msg.Sender := machineID;
+            out_msg.Destination.add(in_msg.Requestor);
+            out_msg.MessageSize := MessageSizeType:Response_Control;
+            // upgrader doesn't get ack from itself, hence the + 1
+            out_msg.AckCount := 0 - dir_entry.Sharers.count() + 1;
+
+            // Upgrade acks use the same TSF sharer set as invalidation requests.
+            if (TSF_en) {
+                NetDest targets := getTSFSharers(dir_entry);
+                targets.remove(in_msg.Requestor);
+                out_msg.AckCount := 0 - targets.count();
+            }
+        }
+    }
+}
+
+action(uu_profileMiss, "\um", desc="Profile the demand miss") {
+    L2cache.profileDemandMiss();
+}
+
+action(uu_profileHit, "\uh", desc="Profile the demand hit") {
+    L2cache.profileDemandHit();
+}
+
+action(uu_profileBIDirty, "\ubid", desc="Profile the back invalidation but dirty") {
+    assert(is_valid(tbe));
+    if (tbe.hasprofileBIDirty) {
+        L2cache.profileBIDirty();
+        tbe.hasprofileBIDirty := false;
+    }
+}
+
+action(sp_setdirEvictbutPUTX, "sp", desc="set dirEvictbutPUTX flag") {
+    assert(is_valid(tbe));
+    tbe.dirEvictbutPUTX := true;
+}
+
+action(nn_addSharer, "\n", desc="Add L1 sharer to list") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        DirEntry dir_entry := getDirEntry(address);
+        assert(is_valid(dir_entry));
+        addSharer(address, in_msg.Requestor, dir_entry);
+        APPEND_TRANSITION_COMMENT( dir_entry.Sharers );
+    }
+}
+
+action(nnu_addSharerFromUnblock, "\nu", desc="Add L1 sharer to list") {
+    peek(L1unblockNetwork_in, ResponseMsg) {
+        DirEntry dir_entry := getDirEntry(address);
+        DPRINTF(RubySlicc, "nnu_addSharerFromUnblock::addr=%x\n", address);
+        //assert(is_valid(cache_entry));
+        assert(is_valid(dir_entry));
+        addSharer(address, in_msg.Sender, dir_entry);
+    }
+}
+
+action(ll_clearSharers, "\l", desc="Remove all L1 sharers from list") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        DirEntry dir_entry := getDirEntry(address);
+        assert(is_valid(dir_entry));
+        if (dir_entry.DirState == State:MT) {
+            assert(dir_entry.Sharers.count() == cluster_size);
+        }
+        dir_entry.Sharers.clear();
+        dir_entry.RealSharers.clear();
+
+        // Clearing a TSF sharer list also releases its S-way reservation.
+        if (TSF_en) {
+            SF.tsfReleaseCompanion(address);
+        }
+    }
+}
+
+action(lc_cleanWaitEvict, "\lc", desc="Remove dirty wait evict flag") {
+    DirEntry dir_entry := getDirEntry(address);
+    if(is_valid(dir_entry)) {
+        dir_entry.waitEvict := false;
+    }
+}
+
+action(mmd_markExclusiveFromDir, "\md", desc="set the exclusive owner") {
+    DirEntry dir_entry := getDirEntry(address);
+    assert(is_valid(dir_entry));
+    assert(dir_entry.Sharers.count() == 1);
+    //dir_entry.Sharers.clear();
+    dir_entry.Exclusive := dir_entry.Sharers.smallestElement();
+    //addSharer(address, in_msg.Sender, dir_entry);
+    DPRINTF(RubySlicc, "mmd_markExclusiveFromDir::addr=%x, exclusive=%d\n"
+                        , address, dir_entry.Exclusive);
+}
+
+action(mmu_markExclusiveFromUnblock, "\mu", desc="set the exclusive owner") {
+    peek(L1unblockNetwork_in, ResponseMsg) {
+        DirEntry dir_entry := getDirEntry(address);
+        State state := getState(tbe, cache_entry, address);
+        DPRINTF(RubySlicc, "mmu_markExclusiveFromUnblock::addr=%x, state=%d, exclusive=%d, sharers count=%d\n"
+                         , address, state, in_msg.Sender, dir_entry.Sharers.count());
+        //assert(is_valid(cache_entry));
+        assert(is_valid(dir_entry));
+        if (state == State:MT_MB || state == State:MT_IIB) {
+            assert(dir_entry.Sharers.count() / cluster_size <= 1);
+        }
+        assert(dir_entry.Sharers.count() % cluster_size == 0);
+        dir_entry.Sharers.clear();
+        dir_entry.RealSharers.clear();
+
+        // Clearing a TSF sharer list also releases its S-way reservation.
+        if (TSF_en) {
+            SF.tsfReleaseCompanion(address);
+        }
+        dir_entry.Exclusive := in_msg.Sender;
+        addSharer(address, in_msg.Sender, dir_entry);
+    }
+}
+
+action(rrf_removeCacheEvictFlag, "\rrf", desc="remove cache evict flag when state is I_I") {
+    DPRINTF(RubySlicc, "rrf_removeCacheEvictFlag::addr=%x\n", address);
+    assert(is_valid(tbe));
+    tbe.cacheToEvict := false;
+}
+
+action(rp_removeCachePendingAddr, "rp", desc="remove pending address") {
+    L2cache.removePendingAddr(address);
+}
+
+action(zz_stallAndWaitL1RequestQueue, "zz", desc="recycle L1 request queue") {
+    stall_and_wait(L1RequestL2Network_in, address);
+}
+
+action(zzt_stallAndWaitTriggerQueue, "zzt", desc="recycle L1 request queue") {
+    stall_and_wait(triggerInPort, address);
+}
+
+action(zn_recycleResponseNetwork, "zn", desc="recycle memory request") {
+    responseL2Network_in.recycle(clockEdge(), cyclesToTicks(recycle_latency));
+}
+
+action(kd_wakeUpDependents, "kd", desc="wake-up dependents") {
+    wakeUpBuffers(address);
+}
+
+
+// TSF replacement retains an exact endpoint and waits for all other sharers.
+// Dirty data is preserved using the ordinary LLC capacity/writeback machinery.
+action(tsf_beginShrink, "tsfBegin", desc="Invalidate all but one exact sharer") {
+    DirEntry dir_entry := getDirEntry(address);
+    assert(TSF_en && is_valid(dir_entry) && is_valid(tbe));
+    assert(dir_entry.RealSharers.count() > 1 && dir_entry.RealSharers.count() <= 4);
+    assert(SF.tsfHasCompanion(address));
+    tbe.tsfRetainedSharer := dir_entry.RealSharers.smallestElement();
+    tbe.dirToEvict := true;
+    enqueue(L1RequestL2Network_out, RequestMsg, to_l1_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:INV_EVC;
+        out_msg.Requestor := machineID;
+        out_msg.Destination := dir_entry.RealSharers;
+        out_msg.Destination.remove(tbe.tsfRetainedSharer);
+        out_msg.MessageSize := MessageSizeType:Request_Control;
+        tbe.pendingAcks := out_msg.Destination.count();
+        SF.profileEvictionsType(2);
+        SF.profileSharersNum(out_msg.Destination.count());
+        SF.profileSnoopNum(out_msg.Destination.count());
+    }
+    SF.profileTSFShrink();
+}
+
+action(tsf_finishShrink, "tsfFinish", desc="Keep one sharer and release the S way") {
+    DirEntry dir_entry := getDirEntry(address);
+    assert(TSF_en && is_valid(tbe) && is_valid(dir_entry));
+    // Dirty invalidation responses cannot be discarded with the S entry.
+    if (tbe.dataBackInvalid) {
+        if (is_invalid(cache_entry)) {
+            assert(L2cache.cacheAvail(address));
+            set_cache_entry(L2cache.allocate(address, new CacheEntry));
+        }
+        cache_entry.DataBlk := tbe.DataBlk;
+        cache_entry.Dirty := true;
+    }
+    L2cache.removePendingAddr(address);
+    dir_entry.Sharers.clear();
+    dir_entry.RealSharers.clear();
+    addSharer(address, tbe.tsfRetainedSharer, dir_entry);
+    SF.tsfCompleteReplacement(address);
+}
+
+// Exact clean and dirty replacement notifications can reduce two entries to
+// one. The requested count-based model can recover LP precision from CV;
+// exact endpoint metadata is used only to model that threshold transition.
+action(tsf_removeCleanSharer, "tsfRemoveS", desc="Remove an exact clean sharer") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        removeTSFSharer(address, in_msg.Requestor, getDirEntry(address));
+    }
+}
+
+action(tsf_removeDirtySharer, "tsfRemoveX", desc="Remove an exact dirty sharer") {
+    peek(triggerInPort, RequestMsg) {
+        removeTSFSharer(address, in_msg.Requestor, getDirEntry(address));
+    }
+}
+
+action(tsf_lastCleanToMemory, "tsfSilent", desc="Notify memory after the last clean copy") {
+    enqueue(responseL2Network_out, ResponseMsg, 1) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:ACK_Silent;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+        out_msg.MessageSize := MessageSizeType:Response_Control;
+    }
+}
+
+// A sole precise requester needs either an LLC response or a memory refetch,
+// never a zero-destination forward that would leave a transaction waiting.
+action(tsf_sendSoleData, "tsfSoleData", desc="Reply to the sole precise requester") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        assert(TSF_en && is_valid(cache_entry));
+        enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
+            out_msg.addr := address;
+            if (in_msg.Type == CoherenceRequestType:GETS ||
+                in_msg.Type == CoherenceRequestType:GET_INSTR) {
+                out_msg.Type := CoherenceResponseType:DATA_EXCLUSIVE;
+            } else {
+                out_msg.Type := CoherenceResponseType:DATA;
+            }
+            out_msg.Sender := machineID;
+            out_msg.Destination.add(in_msg.Requestor);
+            out_msg.DataBlk := cache_entry.DataBlk;
+            out_msg.Dirty := cache_entry.Dirty;
+            out_msg.MessageSize := MessageSizeType:Response_Data;
+            out_msg.AckCount := 0;
+        }
+    }
+}
+
+action(tsf_ackSoleUpgrade, "tsfSoleAck", desc="Grant an upgrade with no other sharers") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+        assert(TSF_en);
+        enqueue(responseL2Network_out, ResponseMsg, to_l1_latency) {
+            out_msg.addr := address;
+            out_msg.Type := CoherenceResponseType:ACK;
+            out_msg.Sender := machineID;
+            out_msg.Destination.add(in_msg.Requestor);
+            out_msg.AckCount := 0;
+            out_msg.MessageSize := MessageSizeType:Response_Control;
+        }
+    }
+}
+
+// All TSF transitions are new. The existing transition tables remain intact.
+transition({NP,SS,M,MT,M_I,I_I,S_I,ISS,IS,IM,SS_MB,MT_MB,MT_IIB,MT_IB,MT_SB,TSF_S_I}, TSF_Wait) {
+}
+
+transition(SS, TSF_Shrink, TSF_S_I) {
+    i_allocateTBE;
+    tsf_beginShrink;
+    c_checkCache;
+    jjt_popTriggerPort;
+}
+
+transition({M_I,I_I,S_I,ISS,IS,IM,SS_MB,MT_MB,MT_IIB,MT_IB,MT_SB,TSF_S_I}, TSF_Shrink) {
+    zzt_stallAndWaitTriggerQueue;
+}
+
+transition(TSF_S_I, TSF_ShrinkAck) {
+    q_updateAck;
+    qq_writeDataToTBE;
+    o_popIncomingResponseQueue;
+}
+
+transition(TSF_S_I, TSF_ShrinkLastAck, SS) {
+    q_updateAck;
+    qq_writeDataToTBE;
+    tsf_finishShrink;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+}
+
+transition(TSF_S_I, {L1_GETS,L1_GETS_withC,L1_GET_INSTR,L1_GETX,L1_UPGRADE,L1_PUTX_front,L1_PUTX_end,TSF_PutS}) {
+    zz_stallAndWaitL1RequestQueue;
+}
+
+transition(TSF_S_I, {SF_Replacement,SF_Replacement_withC,L2_Replacement}) {
+    zzt_stallAndWaitTriggerQueue;
+}
+
+transition(TSF_S_I, MEM_Inv) {
+    zn_recycleResponseNetwork;
+}
+
+transition(TSF_S_I, Mem_Ack) {
+    o_popIncomingResponseQueue;
+}
+
+transition({SS,MT}, TSF_PutS) {
+    tsf_removeCleanSharer;
+    jj_popL1RequestQueue;
+    kd_wakeUpDependents;
+}
+
+transition({M_I,I_I,S_I,ISS,IS,IM,SS_MB,MT_MB,MT_IIB,MT_IB,MT_SB}, TSF_PutS) {
+    zz_stallAndWaitL1RequestQueue;
+}
+
+transition({SS,MT}, TSF_PutSLastWithC, M) {
+    rr_deallocateDirBlock;
+    jj_popL1RequestQueue;
+    kd_wakeUpDependents;
+}
+
+transition({SS,MT}, TSF_PutSLast, NP) {
+    tsf_lastCleanToMemory;
+    rr_deallocateDirBlock;
+    jj_popL1RequestQueue;
+    kd_wakeUpDependents;
+}
+
+transition({NP,SS,M,MT,M_I,I_I,S_I,ISS,IS,IM,SS_MB,MT_MB,MT_IIB,MT_IB,MT_SB,TSF_S_I}, TSF_PutSDrop) {
+    jj_popL1RequestQueue;
+}
+
+transition({MT,SS}, TSF_PutXLast, M) {
+    t_sendWBAck;
+    rr_deallocateDirBlock;
+    jj_popL1RequestQueue;
+    jjt_popTriggerPort;
+    kd_wakeUpDependents;
+}
+
+transition({MT,SS}, TSF_PutXShared) {
+    t_sendWBAck;
+    tsf_removeDirtySharer;
+    lc_cleanWaitEvict;
+    jj_popL1RequestQueue;
+    jjt_popTriggerPort;
+    kd_wakeUpDependents;
+}
+
+transition({MT,SS}, TSF_SelfGetS, ISS) {
+    i_allocateTBE;
+    ss_recordGetSL1ID;
+    a_issueFetchToMemory;
+    jj_popL1RequestQueue;
+}
+
+transition({MT,SS}, TSF_SelfGetX, IM) {
+    i_allocateTBE;
+    xx_recordGetXL1ID;
+    a_issueFetchToMemory;
+    jj_popL1RequestQueue;
+}
+
+transition({MT,SS}, TSF_SelfData, MT_MB) {
+    i_allocateTBE;
+    tsf_sendSoleData;
+    set_setMRU;
+    jj_popL1RequestQueue;
+}
+
+transition({MT,SS}, TSF_SelfUpgrade, MT_MB) {
+    i_allocateTBE;
+    tsf_ackSoleUpgrade;
+    set_setMRU;
+    jj_popL1RequestQueue;
+}
+
+//*****************************************************
+// TRANSITIONS
+//*****************************************************
+
+
+//===============================================
+// BASE STATE - I
+
+transition({M_I, S_I, ISS, IS, IM, SS_MB, MT_MB, MT_IIB, MT_IB, MT_SB},  
+           {L1_PUTX_front, L1_PUTX_end}){
+    zz_stallAndWaitL1RequestQueue;
+}
+
+transition(I_I, L1_PUTX_front) {
+    sp_setdirEvictbutPUTX;
+    zz_stallAndWaitL1RequestQueue;
+}
+
+transition({MT,M,NP}, Pend){
+    zz_stallAndWaitL1RequestQueue;
+}
+
+transition({NP,M,M_I,S_I,I_I}, Pop_ReqIn){
+}
+
+transition({I_I, S_I, ISS, IS, IM, SS_MB, MT_MB, MT_IIB, MT_IB, MT_SB},  
+           {SF_Replacement_withC, SF_Replacement}){
+    zzt_stallAndWaitTriggerQueue;
+}
+
+transition({NP, SS, M, MT}, L1_PUTX_front) {
+    mr_writeDataToCacheFromPUTX;
+}
+
+transition({SS,MT}, L1_PUTX_end) {
+    t_sendWBAck;
+    lc_cleanWaitEvict;
+    jj_popL1RequestQueue;
+    jjt_popTriggerPort;
+    kd_wakeUpDependents;
+}
+
+transition({NP,M}, L1_PUTX_end, M) {
+    t_sendWBAck;
+    jj_popL1RequestQueue;
+    jjt_popTriggerPort;
+    kd_wakeUpDependents;
+}
+
+transition({SS,M,MT}, L2_Replacement, M_I) {
+    i_allocateTBE;
+    rs_recordpreState;
+    c_exclusiveReplacement;
+    rr_deallocateL2CacheBlock;
+    jjt_popTriggerPort;
+    //rr_deallocateDirBlock;
+}
+
+transition(S_I, L2_Replacement, I_I) {
+    // dir eviction encounters cache eviction
+    c_exclusiveReplacement;
+    rr_deallocateL2CacheBlock;
+    jjt_popTriggerPort;
+    //rr_deallocateDirBlock;
+}
+
+transition({MT,SS}, SF_Replacement, I_I) {
+    // directory evicts without cache
+    i_allocateTBE;
+    f_sendInvToSharers;
+    rr_deallocateDirBlock;
+    // Once cache is not avail
+    // we do not pend current
+    // directory eviction
+    jjt_popTriggerPort;
+}
+
+transition(M_I, SF_Replacement, I_I) {
+    // cache eviction but enconter SF
+    // evicts the same address
+    f_sendInvToSharers;
+    rr_deallocateDirBlock;
+    jjt_popTriggerPort;
+}
+
+transition({MT,SS}, SF_Replacement_withC, S_I) {
+    // directory evicts with cache
+    i_allocateTBE;
+    set_setMRU; 
+    // this is to enhance the priority of cache line
+    f_sendInvToSharers;
+    rr_deallocateDirBlock;
+    jjt_popTriggerPort;
+}
+
+transition({I_I, S_I}, Ack) {
+    q_updateAck;
+    // collect data to tbe
+    qq_writeDataToTBE;
+    o_popIncomingResponseQueue;
+}
+
+transition({MT_IIB,SS_MB,MT_MB}, Ack) {
+    q_updateAck;
+    o_popIncomingResponseQueue;
+}
+
+transition(I_I, WB_Data_Keep) {
+    q_updateAck;
+    qq_writeDataToTBE;
+    // may need to send data to memory
+    t_sendDataToMem;
+    o_popIncomingResponseQueue;
+}
+
+transition(I_I, Ack_all, NP) {
+    tt_sendSilentToMem;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+}
+
+transition(I_I, Ack_all_to_M_I, M_I) {
+    //tt_sendSilentToMem;
+    //s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+}
+
+transition(I_I, Ack_all_DtoMem, M_I) {
+    // wait memory respond to change
+    // M_I state to NP
+    t_sendDataToMem;
+    //s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    //rp_removeCachePendingAddr;
+    kd_wakeUpDependents;
+}
+
+transition(S_I, Ack_all, M) {
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    //rp_removeCachePendingAddr;
+    kd_wakeUpDependents;
+}
+
+transition({I_I,S_I}, WB_Data_all, M) {
+    mr_writeDataToCacheFromBackInvalid;
+    uu_profileBIDirty;
+    //rp_removeCachePendingAddr;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+}
+
+transition({SS,MT_SB}, WB_Data, MT_SB) {
+    // add MT_SB in the state is for the
+    // situation that two requestor acccess
+    // at the same time, so there are two
+    // unblock can be received
+    mr_writeDataToCacheFromRespond;
+    rp_removeCachePendingAddr;
+    o_popIncomingResponseQueue;
+}
+
+transition({MT_IIB,SS_MB,MT_MB}, WB_Data) {
+    mr_writeDataToTBEFromRespond;
+    q_updateAck;
+    //rp_removeCachePendingAddr;
+    o_popIncomingResponseQueue;
+}
+
+// transition(MT_IB, WB_Data, SS) {
+//     //m_writeDataToCache;
+//     mr_writeDataToCacheFromRespond;
+//     rp_removeCachePendingAddr;
+//     s_deallocateTBE;
+//     o_popIncomingResponseQueue;
+//     kd_wakeUpDependents;
+// }
+
+transition({MT_IIB,MT_MB,SS_MB}, Ack_all) {
+    // this means the fwd_gets encounters
+    // I state, need to fetch memory
+    a_issueFetchToMemoryForL1fwdfail;
+    o_popIncomingResponseQueue;
+}
+
+// transition(SS_MB, Ack_all) {
+//     ee_sendDataToGetXRequestor;
+//     o_popIncomingResponseQueue;
+// }
+
+transition(MT_IIB, WB_Data_all, MT_SB) {
+    mr_writeDataToCacheFromRespond;
+    mr_writeDataToTBEFromRespond;
+    rp_removeCachePendingAddr;
+    e_sendDataToGetSRequestors;
+    //uu_profileBIDirty;
+    o_popIncomingResponseQueue;
+    //kd_wakeUpDependents;
+}
+
+transition(MT_MB, WB_Data_all) {
+    mr_writeDataToCacheFromRespond;
+    mr_writeDataToTBEFromRespond;
+    rp_removeCachePendingAddr;
+    e_sendDataToGetSRequestors;
+    //uu_profileBIDirty;
+    o_popIncomingResponseQueue;
+    //kd_wakeUpDependents;
+}
+
+transition(SS_MB, WB_Data_all) {
+    mr_writeDataToTBEFromRespond;
+    ee_sendDataToGetXRequestor;
+    o_popIncomingResponseQueue;
+}
+
+transition({MT_MB,MT_IIB},  Ack_all_with_cache) {
+    //ll_clearSharers; // because the before state MT
+    // is false because silent evict
+    dsc_sendDataToGetSRequestorsFromCache;
+    o_popIncomingResponseQueue;
+}
+
+transition({IM, IS, ISS, SS_MB, MT_MB, MT_IIB, MT_IB, MT_SB}, {L2_Replacement}) {
+    //zz_stallAndWaitL1RequestQueue;
+    zzt_stallAndWaitTriggerQueue;
+}
+
+transition({IM, IS, ISS, SS_MB, MT_MB, MT_IIB, MT_IB, MT_SB}, MEM_Inv) {
+    zn_recycleResponseNetwork;
+}
+
+transition({I_I, S_I, M_I, NP}, MEM_Inv) {
+    o_popIncomingResponseQueue;
+}
+
+transition({SS_MB, MT_MB, MT_IIB, MT_IB, MT_SB}, {L1_GETS, L1_GET_INSTR, L1_GETX, L1_UPGRADE}) {
+    zz_stallAndWaitL1RequestQueue;
+}
+
+transition({IS, ISS}, {L1_GETX,L1_GETS, L1_GET_INSTR}) {
+    zz_stallAndWaitL1RequestQueue;
+}
+
+transition(IM, {L1_GETX, L1_GETS, L1_GET_INSTR}) {
+    zz_stallAndWaitL1RequestQueue;
+}
+
+transition({I_I, S_I, M_I}, {L1_GETX, L1_UPGRADE, L1_GETS, L1_GET_INSTR}) {
+    zz_stallAndWaitL1RequestQueue;
+}
+
+/////////////////////////////////////////////
+///////second level unblock/exc/mem_ack//////
+/////////////////////////////////////////////
+
+transition(NP, {L1_GETS, L1_GET_INSTR},  ISS) {
+    //qq_allocateL2CacheBlock;
+    qq_allocateDirBlock;
+    ll_clearSharers;
+    nn_addSharer;
+    i_allocateTBE;
+    ss_recordGetSL1ID;
+    a_issueFetchToMemory;
+    jj_popL1RequestQueue;
+}
+
+transition(NP, L1_GETX, IM) {
+    //qq_allocateL2CacheBlock;
+    qq_allocateDirBlock;
+    ll_clearSharers;
+    // nn_addSharer;
+    i_allocateTBE;
+    xx_recordGetXL1ID;
+    a_issueFetchToMemory;
+    jj_popL1RequestQueue;
+}
+
+// transitions from SS
+transition(SS, {L1_GETS, L1_GET_INSTR}, MT_IIB) {
+    i_allocateTBE;
+    qc_clearDirIPSDptr;
+    ds_sendSharedDataToRequestor;
+    nn_addSharer;
+    c_checkCache;
+    set_setMRU;
+    uu_profileHit;
+    jj_popL1RequestQueue;
+}
+
+transition(SS, L1_GETS_withC) {
+    i_allocateTBE;
+    qc_clearDirIPSDptr;
+    ds_sendSharedDataToRequestor;
+    nn_addSharer;
+    set_setMRU;
+    uu_profileHit;
+    jj_popL1RequestQueue;
+}
+
+transition(SS, {L1_GETX,L1_UPGRADE}, SS_MB) {
+    i_allocateTBE;
+    d_sendDataToRequestor;
+    qr_resetDirPPtrOnWrite;
+    //fwm_sendFwdInvToSharersMinusRequestor;
+    ss_recordGetSL1ID;
+    set_setMRU;
+    uu_profileHit;
+    jj_popL1RequestQueue;
+}
+
+transition(M, L1_GETX, MT_MB) {
+    d_sendDataToRequestor;
+    qr_resetDirPPtrOnWrite;
+    set_setMRU;
+    uu_profileHit;
+    jj_popL1RequestQueue;
+}
+
+transition(M, L1_GET_INSTR, SS) {
+    d_sendDataToRequestor;
+    nn_addSharer;
+    set_setMRU;
+    uu_profileHit;
+    jj_popL1RequestQueue;
+}
+
+transition(M, L1_GETS, MT_MB) {
+    dd_sendExclusiveDataToRequestor;
+    set_setMRU;
+    uu_profileHit;
+    jj_popL1RequestQueue;
+}
+
+// transitions from MT
+transition(MT, {L1_GETX, L1_UPGRADE}, MT_MB) {
+    i_allocateTBE;
+    b_forwardRequestToExclusive;
+    qr_resetDirPPtrOnWrite;
+    ss_recordGetSL1ID;
+    //xx_recordGetXL1ID;
+    set_setMRU;
+    jj_popL1RequestQueue;
+}
+
+transition(MT, {L1_GETS, L1_GET_INSTR}, MT_IIB) {
+    i_allocateTBE;
+    qc_clearDirIPSDptr;
+    b_forwardRequestToExclusive;
+    ss_recordGetSL1ID;
+    c_checkCache; // need to check cache allovcation
+    set_setMRU;
+    jj_popL1RequestQueue;
+}
+
+/////////////////////////////////////////////
+/////////last level unblock/exc/mem_ack//////
+/////////////////////////////////////////////
+
+transition({SS_MB,MT_MB,MT_IIB}, Exclusive_Unblock, MT) {
+    // update actual directory
+    mmu_markExclusiveFromUnblock;
+    rp_removeCachePendingAddr;
+    s_deallocateTBE;
+    k_popUnblockQueue;
+    kd_wakeUpDependents;
+}
+
+transition({MT_SB,MT_IIB}, Unblock, SS) {
+    nnu_addSharerFromUnblock;
+    s_deallocateTBE;
+    k_popUnblockQueue;
+    kd_wakeUpDependents;
+}
+
+// transitions from IS/IM
+transition(ISS, Mem_Data, MT_MB) {
+    m_allocDataFromMem;
+    ex_sendExclusiveDataToGetSRequestors;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+}
+
+transition(IM, Mem_Data, MT_MB) {
+    m_allocDataFromMem;
+    ee_sendDataToGetXRequestor;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+}
+
+transition({MT_MB,MT_IIB}, Mem_Data, MT_MB) {
+    ed_sendDataToDirElement;
+    o_popIncomingResponseQueue;
+}
+
+transition(SS_MB, Mem_Data) {
+    ed_sendDataToDirElement;
+    o_popIncomingResponseQueue;
+}
+
+transition(MT_IIB, Mem_Data_to_MT_SB, MT_SB) {
+    m_allocDataFromMem;
+    mr_writeDataToCacheFromRespond;
+    rp_removeCachePendingAddr;
+    e_sendDataToGetSRequestors;
+    o_popIncomingResponseQueue;
+}
+
+transition({SS,MT}, MEM_Inv, M_I) {
+    i_allocateTBE;
+    sf_setMemoryInv;
+    f_sendInvToSharers;
+    rr_deallocateL2CacheBlock;
+    rr_deallocateDirBlock;
+    o_popIncomingResponseQueue;
+}
+
+transition(M_I, WB_Data) {
+    mr_writeDataToTBEFromRespond;
+    q_updateAck;
+    o_popIncomingResponseQueue;
+}
+
+transition(M_I, Ack) {
+    q_updateAck;
+    o_popIncomingResponseQueue;
+}
+
+transition(M_I, WB_Data_all) {
+    mr_writeDataToTBEFromRespond;
+    c_memoryReplacement;
+    o_popIncomingResponseQueue;
+}
+
+transition(M, MEM_Inv, M_I) {
+    i_allocateTBE;
+    c_memoryReplacement;
+    rr_deallocateL2CacheBlock;
+    o_popIncomingResponseQueue;
+}
+
+transition(M_I, Mem_Ack, NP) {
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+}
+
+transition({S_I,NP,M,MT,MT_MB,ISS,IM,IS,MT_IIB,MT_SB,SS}, Mem_Ack) {
+    // this is for cache eviction but
+    // encouters SF eviction
+    o_popIncomingResponseQueue;
+}
+
+transition(I_I, Mem_Ack) {
+    // this is for cache eviction but
+    // encouters SF eviction. I_I state
+    // need remove cacheEvict flag
+    rrf_removeCacheEvictFlag;
+    o_popIncomingResponseQueue;
+}
+
+transition(M_I, Mem_Ack_MT, MT) {
+    //mmd_markExclusiveFromDir;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+}
+
+transition(M_I, Mem_Ack_SS, SS) {
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+}

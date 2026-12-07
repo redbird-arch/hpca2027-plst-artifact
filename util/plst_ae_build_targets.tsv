@@ -1,0 +1,2 @@
+# Profile<TAB>SCons target. Add future AE build profiles here.
+minimal	build/X86_MESI_Three_Level/gem5.opt
