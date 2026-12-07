@@ -35,12 +35,28 @@ hpca2027-plst-artifact/
 
 Use an x86-64 Linux compute node with Bash, Python 3, Docker, and at least three allocated CPU cores. The container launcher needs access to `/dev/loop0` and permission to start privileged containers. The initial image build needs internet access.
 
-## 1. Build the image and compile gem5
+## Clone the repository and download the inputs
 
-From the directory containing the checkout, run on the host.
+On the host, use Git 2.30 or newer for this SHA-256 repository and install Git LFS for the dedup input.
 
 ```bash
+git clone https://github.com/redbird-arch/hpca2027-plst-artifact.git
 cd hpca2027-plst-artifact
+git lfs install --local
+git lfs pull
+```
+
+Check that the downloaded dedup input is **193024000 bytes**.
+
+```bash
+stat -c %s tests/Parsec_File/inputs/dedup/large_media.dat
+```
+
+## 1. Build the image and compile gem5
+
+From the repository root, run on the host.
+
+```bash
 ./build_docker_image.sh
 ./enter_docker_container.sh
 ```
