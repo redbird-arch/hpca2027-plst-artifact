@@ -1,6 +1,6 @@
 # PLST: Process-Level Sharer Tracking for Large-Scale Coherence Management
 
-This HPCA 2027 artifact evaluates PLST in gem5 syscall-emulation mode. It includes 14 benchmarks, their inputs, and scripts for the performance panels.
+This HPCA 2027 artifact evaluates PLST in gem5 syscall-emulation mode. The experiment scripts run 13 benchmarks using the included binaries and inputs.
 
 ## Structure
 
@@ -78,22 +78,22 @@ Both runners accept `--scheduler auto|lsf|local` (default `auto`). Auto selects 
 
 ### 2.a Run minimal experiments
 
-The minimal run reproduces the 4-, 16- and 64-thread performance bars in under Random placement. It runs FBV, CGV and PLST for each of 14 benchmarks (42 groups) using up to 72 host cores by default.
+The minimal run reproduces the 4-, 16- and 64-thread performance bars under Random placement. It runs FBV, CGV and PLST for each of 13 benchmarks (39 groups) using up to 72 host cores by default.
 
 ```bash
 ./plst_minimal_run.sh
 ```
 
-**For a quick check**, run one group on three cores instead. In an earlier 16-thread Random run, the three `particlefilter` simulations took about 27 to 36 minutes each and ran in parallel. Allow roughly 40 minutes on a comparable host. For the full minimal run, budget **five days or more**. In our reference batch, 42 groups had completed after nearly ten days. Wall time varies substantially with the benchmark, simulated thread count and available host cores.
+**For a quick check**, run one group on three cores instead. In an earlier 16-thread Random run, the three `particlefilter` simulations took about 27 to 36 minutes each and ran in parallel. Allow roughly 40 minutes on a comparable host. For the full minimal run, budget **five days or more**. The earlier, larger reference batch took nearly ten days. Wall time varies substantially with the benchmark, simulated thread count and available host cores.
 
 ```bash
 ./plst_minimal_run.sh --benchmarks particlefilter --threads 16 --resources 3
 ```
 
-**For the fastest full run**, we recommend at least 64 host CPU cores. If you have 128 or more cores available, request 126 so that all 42 three-core groups can run concurrently when resources are available.
+**For the fastest full run**, we recommend at least 64 host CPU cores. If you have 128 or more cores available, request 126 so that all 39 three-core groups can run concurrently when resources are available.
 
 ```bash
-./plst_minimal_run.sh --resources 126
+./plst_minimal_run.sh --resources 117
 ```
 
 **Plot minimal results** After the selected run finishes, plot the latest minimal batch. The quick check produces just the completed benchmark.
@@ -106,7 +106,7 @@ The plot is saved to `picture/minimal_results.pdf`. To select an earlier batch, 
 
 ### 2.b Run scheduling sensitivity experiments (optional)
 
-Scheduling sensitivity experiments compares three thread placements at 64 threads. This run adds Contiguous and Cross Group for all 14 benchmarks (28 groups). The plot takes its Random measurements from the 64-thread results of the full minimal run in Section 2.a.
+The scheduling sensitivity experiment compares three thread placements at 64 threads. This run adds Contiguous and Cross Group for all 13 benchmarks (26 groups). The plot takes its Random measurements from the 64-thread results of the full minimal run in Section 2.a.
 
 ```bash
 ./plst_sch_sen_run.sh

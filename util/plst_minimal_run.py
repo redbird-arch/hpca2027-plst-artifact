@@ -27,7 +27,7 @@ CONFIG = "configs/deprecated/example/se.py"
 PARSEC_BENCHMARKS = ("dedup", "blackscholes", "swaptions", "freqmine", "fluidanimate")
 BENCHMARKS = PARSEC_BENCHMARKS + (
     "btree", "bfs", "lud", "nw", "pathfinder", "particlefilter",
-    "cachebw", "bwmem", "multilevel",
+    "cachebw", "bwmem",
 )
 SCHEMES = {"fbv": (0, 1), "cgv": (1, 4), "plst": (2, 4)}
 # Launch these schemes one at a time after the group's other selected schemes exit.
@@ -121,7 +121,6 @@ def workload_args(name, threads, source, work, schedule_sensitivity):
         "particlefilter": ["-x", "1000", "-y", "1000", "-z", "1",
                            "-np", "192000", "-nt", n],
         "pathfinder": ["1500000", "8", n],
-        "multilevel": ["4096", "4", "4", n, "4", "1"],
         "blackscholes": [n, str(parsec / "inputs/blackscholes/in_64K.txt"),
                          str(work / "prices.txt")],
         # Fig. 15 follows regression.py's -t N. Fig. 14 selects OpenMP workers via --env.
